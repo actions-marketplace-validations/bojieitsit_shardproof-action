@@ -11,10 +11,24 @@ from .render import MARKDOWN_FOOTER, XCODE_MARKDOWN_FOOTER, markdown, terminal
 from .verify import Summary
 
 SUMMARY_FORMAT = "shardproof.summary.v1"
+PLAN_FORMAT = "shardproof.xcode.plan.v1"
+PLAN_FOOTER = (
+    "Plan selections describe what Xcode should run. Check results to verify execution."
+)
+JUNIT_FORMAT = "shardproof.junit.v1"
+JUNIT_FOOTER = "JUnit reports alone cannot reveal tests missing from every job."
+JUNIT_PYTEST_FORMAT = "shardproof.junit.pytest.v1"
+JUNIT_PYTEST_FOOTER = (
+    "Check that the collection and XML reports belong to the same run."
+)
 
 
 def normalized(path: Path) -> Path:
-    return Path(unicodedata.normalize("NFC", str(path.resolve())).casefold())
+    try:
+        resolved = path.resolve()
+    except RuntimeError as error:
+        raise ValueError("Cannot resolve a path with a symlink loop") from error
+    return Path(unicodedata.normalize("NFC", str(resolved)).casefold())
 
 
 def prepare_summaries(
@@ -40,14 +54,29 @@ def prepare_summaries(
                 previous = json.loads(path.read_text(encoding="utf-8"))
             except (ValueError, RecursionError):
                 previous = None
-            owned = (
-                isinstance(previous, dict) and previous.get("format") == SUMMARY_FORMAT
+            owned = isinstance(previous, dict) and previous.get("format") in (
+                SUMMARY_FORMAT,
+                PLAN_FORMAT,
+                JUNIT_FORMAT,
+                JUNIT_PYTEST_FORMAT,
             )
         else:
             text = path.read_text(encoding="utf-8")
             owned = text.startswith(
                 "## Shardproof\n\n**Distribution: "
             ) and text.endswith((MARKDOWN_FOOTER + "\n", XCODE_MARKDOWN_FOOTER + "\n"))
+            owned = owned or (
+                text.startswith("## Shardproof\n\n**Xcode plan: ")
+                and text.endswith(PLAN_FOOTER + "\n")
+            )
+            owned = owned or (
+                text.startswith("## Shardproof\n\n**JUnit overlap: ")
+                and text.endswith(JUNIT_FOOTER + "\n")
+            )
+            owned = owned or (
+                text.startswith("## Shardproof\n\n**JUnit vs pytest: ")
+                and text.endswith(JUNIT_PYTEST_FOOTER + "\n")
+            )
         if not owned:
             raise ValueError(f"{path}: refusing to overwrite an unrelated file")
     for path in outputs:
@@ -60,19 +89,21 @@ def publish_summary(args: argparse.Namespace, summary: Summary, runner: str) -> 
         write_json(args.json, {"format": SUMMARY_FORMAT, **asdict(summary)})
     if args.markdown:
         write_text(args.markdown, markdown(summary, runner=runner))
-    if summary.status == "incomplete":
+    return summary_exit(summary.status, args.strict)
+
+
+def summary_exit(status: str, strict: bool) -> int:
+    if status == "incomplete":
         return 2
-    if summary.status == "mismatch":
-        if args.strict:
+    if status == "mismatch":
+        if strict:
             return 1
         print("\nWarning only. Use --strict to fail on a mismatch.")
     return 0
 
 
 def summary_options(run: argparse.ArgumentParser) -> None:
-    run.add_argument(
-        "--strict", action="store_true", help="Return 1 on a distribution mismatch."
-    )
+    run.add_argument("--strict", action="store_true", help="Return 1 on a mismatch.")
     run.add_argument(
         "--json", type=Path, help="Write detailed JSON, including raw test IDs."
     )
