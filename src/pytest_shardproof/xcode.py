@@ -1,4 +1,5 @@
 import argparse
+import re
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -11,6 +12,7 @@ from .artifacts import parse_object, write_json
 from .output import prepare_summaries, publish_summary, summary_options
 from .render import terminal
 from .verify import Summary, summarize
+from .xcode_plan import check_plans
 
 OUTCOMES = {
     "Passed": "passed",
@@ -70,20 +72,61 @@ def _read(path: Path) -> dict:
     return parse_object(result.stdout.decode("utf-8"))
 
 
+def _hierarchical_tests(plan: dict) -> list[str]:
+    tests = []
+    stack = [(plan, (), False)]
+    while stack:
+        node, path, inherited = stack.pop()
+        kind = _text(node, "kind")
+        name = _text(node, "name")
+        disabled = node.get("disabled", False)
+        if disabled is not True and disabled is not False:
+            raise ValueError("Invalid disabled flag in Xcode enumeration")
+        disabled = inherited or disabled
+        children = _objects(node.get("children", []), "children")
+        if node is plan:
+            if kind != "plan" or any(
+                child.get("kind") != "target" for child in children
+            ):
+                raise ValueError("Expected an Xcode plan containing test targets")
+        else:
+            if "/" in name:
+                raise ValueError("Ambiguous name in Xcode enumeration")
+            path = (*path, name)
+            if kind == "test":
+                if children:
+                    raise ValueError("Unexpected children under an Xcode test")
+                if not disabled:
+                    tests.append("/".join(path))
+            elif kind not in ("class", "suite", "target") or (
+                kind == "target" and len(path) != 1
+            ):
+                raise ValueError("Unsupported node in Xcode enumeration")
+        stack.extend((child, path, disabled) for child in reversed(children))
+    return tests
+
+
 def _plan(path: Path) -> tuple[str, list[str]]:
     if not path.is_file():
-        raise ValueError("Expected a flat Xcode test enumeration JSON file")
+        raise ValueError("Expected an Xcode test enumeration JSON file")
     data = _read(path)
     if data.get("errors") != []:
         raise ValueError("Invalid enumeration or Xcode reported errors")
     plan = _one(data, "values")
-    enabled = _objects(plan.get("enabledTests"), "enabledTests")
-    tests = [_text(item, "identifier") for item in enabled]
+    if "kind" in plan or "children" in plan:
+        if any(key in plan for key in ("testPlan", "enabledTests", "disabledTests")):
+            raise ValueError("Mixed flat and hierarchical Xcode enumerations")
+        name = _text(plan, "name")
+        tests = _hierarchical_tests(plan)
+    else:
+        name = _text(plan, "testPlan")
+        enabled = _objects(plan.get("enabledTests"), "enabledTests")
+        tests = [_text(item, "identifier") for item in enabled]
     if not tests or len(set(tests)) != len(tests):
         raise ValueError("Expected a nonempty list of unique Xcode test IDs")
-    if any("/" not in name or not all(name.split("/")) for name in tests):
-        raise ValueError("Collect the plan with -test-enumeration-style flat")
-    return _text(plan, "testPlan"), tests
+    if any("/" not in test or not all(test.split("/")) for test in tests):
+        raise ValueError("Expected complete Xcode test IDs")
+    return name, tests
 
 
 def _profile(data: dict) -> tuple:
@@ -98,6 +141,44 @@ def _profile(data: dict) -> tuple:
         device.get("osBuildNumber"),
         device.get("platform"),
     )
+
+
+def _distinct_argument_groups(case: dict, children: list[dict]) -> bool:
+    if not any(
+        group.get("nodeType") == "Arguments" and group.get("children")
+        for group in children
+    ):
+        return False
+    url = case.get("nodeIdentifierURL")
+    if not isinstance(url, str) or not url.startswith("test://") or "?" in url:
+        return False
+    prefix = url + "?args="
+    seen = set()
+    for group in children:
+        if group.get("nodeType") != "Arguments":
+            return False
+        outcome = group.get("result")
+        if not isinstance(outcome, str) or outcome not in OUTCOMES:
+            return False
+        runs = _objects(group.get("children", []), "children")
+        if runs and (len(runs) < 2 or "nodeIdentifierURL" in group):
+            return False
+        for run in runs or [group]:
+            if runs and (
+                run.get("nodeType") != "Repetition"
+                or run.get("nodeIdentifier") != "0"
+                or _objects(run.get("children", []), "children")
+                or _text(run, "result") not in OUTCOMES
+            ):
+                return False
+            identifier = run.get("nodeIdentifierURL")
+            if not isinstance(identifier, str) or not identifier.startswith(prefix):
+                return False
+            key = identifier[len(prefix) :]
+            if not re.fullmatch("[0-9a-f]{64}", key) or key in seen:
+                return False
+            seen.add(key)
+    return True
 
 
 def _cases(data: dict, plan: str) -> list[tuple[str, str]]:
@@ -135,6 +216,8 @@ def _cases(data: dict, plan: str) -> list[tuple[str, str]]:
         elif kind != "Test Suite" and node is not root:
             raise ValueError("Unsupported Xcode test hierarchy")
         children = _objects(node.get("children", []), "children")
+        if kind == "Test Case" and _distinct_argument_groups(node, children):
+            continue
         if not inside_case and not children:
             raise ValueError("Empty Xcode test group")
         stack.extend((child, target, inside_case) for child in children)
@@ -216,6 +299,8 @@ def replay_snapkit() -> int:
 
 
 def check_xcode(args: argparse.Namespace) -> int:
+    if args.compare_plans:
+        return check_plans(args)
     if args.demo:
         if any(
             (
@@ -243,16 +328,28 @@ def configure_xcode(xcode: argparse.ArgumentParser) -> None:
         "--demo", action="store_true", help="Replay a local SnapKit split offline."
     )
     source.add_argument(
+        "--compare-plans",
+        metavar=("BASE", "CURRENT"),
+        nargs=2,
+        action="extend",
+        type=Path,
+        help="Review removed method selectors in two .xctestplan files.",
+    )
+    source.add_argument(
         "--plan",
         type=Path,
-        help="Flat JSON from xcodebuild -enumerate-tests.",
+        help="Flat or hierarchical JSON from xcodebuild -enumerate-tests.",
     )
     xcode.add_argument("--shards", type=int, help="Expected number of jobs.")
     xcode.add_argument(
         "--results",
+        action="extend",
         nargs="+",
         type=Path,
-        help="One .xcresult bundle or xcresulttool tests JSON per job, in shard order.",
+        help=(
+            "One .xcresult bundle or xcresulttool tests JSON per job, in shard order. "
+            "Repeat to append more results."
+        ),
     )
     summary_options(xcode)
     xcode.set_defaults(func=check_xcode)
@@ -261,7 +358,7 @@ def configure_xcode(xcode: argparse.ArgumentParser) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="shardproof-xcode",
-        description="Check XCTest and Swift Testing jobs against an Xcode enumeration.",
+        description="Check XCTest and Swift Testing jobs or compare Xcode test plans.",
     )
     configure_xcode(parser)
     args = parser.parse_args()
